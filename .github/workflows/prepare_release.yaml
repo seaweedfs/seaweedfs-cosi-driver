@@ -1,0 +1,191 @@
+name: Prepare release
+
+# Cuts a driver release in one run:
+#   1. (optional) move github.com/seaweedfs/seaweedfs to its latest commit, and
+#      the Dockerfile's Go image to the go.mod Go version
+#   2. build and test
+#   3. commit to main, push the v<version> tag
+#   4. build, push and sign the image (docker-publish.yaml)
+#   5. create the GitHub release
+#
+# The seaweedfs release workflow (release_version_bump.yml) dispatches this with
+# bump=patch and update_seaweedfs=true, waits for the run, and the next
+# seaweedfs release points the Helm chart's cosi.image at the newest release.
+# The release is created last, so a published release always has its image.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Explicit version, e.g. v0.6.0 (leave empty to bump the latest v* tag)"
+        required: false
+        type: string
+      bump:
+        description: "Semver part to bump when version is empty"
+        required: true
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      update_seaweedfs:
+        description: "Move github.com/seaweedfs/seaweedfs to its latest commit first"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "Build and test, and show the changes, but do not commit, tag, publish or release"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      seaweedfs_old: ${{ steps.deps.outputs.old }}
+      seaweedfs_new: ${{ steps.deps.outputs.new }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Compute the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          CUR=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+          CUR=${CUR:-v0.0.0}
+          if [ -n "$INPUT_VERSION" ]; then
+            NEW="v${INPUT_VERSION#v}"
+            if ! [[ "$NEW" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::version must be vMAJOR.MINOR.PATCH (got '$INPUT_VERSION')"
+              exit 1
+            fi
+          else
+            IFS=. read -r MAJOR MINOR PATCH <<<"${CUR#v}"
+            case "$BUMP" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              patch) PATCH=$((PATCH + 1)) ;;
+              *) echo "::error::unknown bump '$BUMP'"; exit 1 ;;
+            esac
+            NEW="v${MAJOR}.${MINOR}.${PATCH}"
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${NEW}" >/dev/null 2>&1; then
+            echo "::error::Tag ${NEW} already exists."
+            exit 1
+          fi
+          echo "current: ${CUR}, new: ${NEW}"
+          echo "tag=${NEW}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Update the SeaweedFS dependency
+        id: deps
+        if: ${{ inputs.update_seaweedfs }}
+        env:
+          # seaweedfs can require a newer Go than go.mod names.
+          GOTOOLCHAIN: auto
+        run: |
+          set -euo pipefail
+          sw() { go list -m -f '{{.Version}}' github.com/seaweedfs/seaweedfs; }
+          OLD=$(sw)
+          # No -u: other modules move only as far as seaweedfs requires.
+          go get github.com/seaweedfs/seaweedfs@latest
+          go mod tidy
+          NEW=$(sw)
+          echo "SeaweedFS: ${OLD} -> ${NEW}"
+          echo "old=${OLD}" >> "$GITHUB_OUTPUT"
+          echo "new=${NEW}" >> "$GITHUB_OUTPUT"
+
+          # The golang image sets GOTOOLCHAIN=local, so it must be at least
+          # the go.mod Go version, which seaweedfs can raise.
+          GO_VERSION=$(go mod edit -json | jq -r .Go)
+          if [[ "$GO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            sed -i -E "s|^(FROM docker.io/library/golang:)[0-9.]+( .*)$|\1${GO_VERSION}\2|" Dockerfile
+          fi
+          grep -n '^FROM docker.io/library/golang:' Dockerfile
+
+      - name: Set up the Go go.mod now names
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build and test
+        run: |
+          go build ./...
+          go vet ./...
+          go test ./...
+
+      - name: Build the image
+        run: docker build --file Dockerfile .
+
+      - name: Show the changes
+        run: git --no-pager diff --stat
+
+      - name: Commit, and push the tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git add -A
+            git commit -m "${TAG#v}"
+            git push origin HEAD:main
+          fi
+          git tag "$TAG"
+          git push origin "$TAG"
+
+  publish:
+    needs: prepare
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/docker-publish.yaml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+
+  release:
+    needs: [prepare, publish]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          OLD: ${{ needs.prepare.outputs.seaweedfs_old }}
+          NEW: ${{ needs.prepare.outputs.seaweedfs_new }}
+        run: |
+          set -euo pipefail
+          NOTES="Image \`ghcr.io/${REPO}:${TAG}\`."
+          if [ -n "$NEW" ] && [ "$OLD" != "$NEW" ]; then
+            NOTES="${NOTES}"$'\n\n'"SeaweedFS dependency: \`${OLD}\` → \`${NEW}\`"
+            NOTES="${NOTES}"$'\n'"https://github.com/seaweedfs/seaweedfs/compare/${OLD##*-}...${NEW##*-}"
+          fi
+          gh release create "$TAG" -R "$REPO" --title "$TAG" --generate-notes --notes "$NOTES" --verify-tag
