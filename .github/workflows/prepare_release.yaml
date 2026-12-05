@@ -153,8 +153,8 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet; then
-            git add -A
+          git add go.mod go.sum Dockerfile
+          if ! git diff --cached --quiet; then
             git commit -m "${TAG#v}"
             git push origin HEAD:main
           fi
