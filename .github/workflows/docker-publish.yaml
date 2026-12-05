@@ -70,6 +70,8 @@ jobs:
         uses: docker/metadata-action@v5.5.1
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # A call builds the tag prepare_release.yaml just committed, not github.sha.
+          context: ${{ inputs.tag != '' && 'git' || 'workflow' }}
           # The same tags either way: the release tag, plus latest.
           tags: |
             type=ref,event=tag,enable=${{ inputs.tag == '' }}
