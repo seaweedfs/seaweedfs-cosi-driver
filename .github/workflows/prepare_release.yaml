@@ -116,9 +116,14 @@ jobs:
           echo "new=${NEW}" >> "$GITHUB_OUTPUT"
 
           # The golang image sets GOTOOLCHAIN=local, so it must be at least
-          # the go.mod Go version, which seaweedfs can raise.
-          GO_VERSION=$(go mod edit -json | jq -r .Go)
-          if [[ "$GO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          # the go.mod Go version, which seaweedfs can raise. Never lower it.
+          GO_VERSION=$(go mod edit -json | jq -r '.Go // empty')
+          IMAGE_GO=$(sed -nE 's|^FROM docker.io/library/golang:([0-9.]+) .*$|\1|p' Dockerfile)
+          if ! [[ "$GO_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || [ -z "$IMAGE_GO" ]; then
+            echo "::error::cannot match go.mod Go '${GO_VERSION}' to the Dockerfile golang image '${IMAGE_GO}'"
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$IMAGE_GO" "$GO_VERSION" | sort -V | tail -n1)" != "$IMAGE_GO" ]; then
             sed -i -E "s|^(FROM docker.io/library/golang:)[0-9.]+( .*)$|\1${GO_VERSION}\2|" Dockerfile
           fi
           grep -n '^FROM docker.io/library/golang:' Dockerfile
